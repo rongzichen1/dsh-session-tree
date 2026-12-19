@@ -1,0 +1,45 @@
+{
+  "name": "dsh-session-tree",
+  "version": "1.0.0",
+  "description": "Groups related conversations into a relationship tree: a sidebar-foot button opens a drawer showing which session continued from which, each link carrying a one-line note, and a conversation_tree tool lets the agent do the grouping after reading the sessions.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "conversation-tree"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rongzichen1/dsh-session-tree.git"
+  },
+  "homepage": "https://github.com/rongzichen1/dsh-session-tree#readme",
+  "bugs": {
+    "url": "https://github.com/rongzichen1/dsh-session-tree/issues"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "README.md",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": []
+    }
+  }
+}
