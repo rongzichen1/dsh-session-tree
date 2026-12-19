@@ -1,14 +1,15 @@
 {
   "name": "dsh-session-tree",
-  "version": "1.0.0",
-  "description": "Groups related conversations into a relationship tree: a sidebar-foot button opens a drawer showing which session continued from which, each link carrying a one-line note, and a conversation_tree tool lets the agent do the grouping after reading the sessions.",
+  "version": "1.1.0",
+  "description": "Groups related conversations into a relationship tree, looks up related conversations, and searches session titles, user questions, and assistant answers by keywords: a sidebar-foot button opens a drawer showing which session continued from which, each link carrying a one-line note, a search box finds sessions where all keywords appear in the selected fields, and a conversation_tree tool lets the agent group sessions, find related conversations, or search their text.",
   "type": "module",
   "license": "MIT",
   "keywords": [
     "dsh",
     "dsh-plugin",
     "deepseek-harness",
-    "conversation-tree"
+    "conversation-tree",
+    "conversation-search"
   ],
   "repository": {
     "type": "git",

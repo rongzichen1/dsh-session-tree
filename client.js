@@ -18,6 +18,18 @@ window.__ModuleLoader__.load({
       running: '运行中',
       forked: '派生',
       searchPlaceholder: '按标题或工作区筛选…',
+      contentSearchPlaceholder: '搜标题、提问或回答：多个关键词用空格分隔，全部命中…',
+      searchContent: '搜关键词',
+      searching: '搜索中…',
+      searchResults: '关键词命中',
+      searchHits: '处命中',
+      searchEmpty: '没有同时包含这些关键词的对话。',
+      searchFailed: ' 个会话读取失败',
+      searchFieldsLabel: '搜索范围',
+      searchFieldTitle: '标题',
+      searchFieldQuestion: '提问',
+      searchFieldAnswer: '回答',
+      searchNote: '每个关键词必须在同一会话的所选范围里全部出现（不要求相邻，不区分大小写）。相关对话和关键词搜索互不影响，可以同时用。',
       refresh: '刷新',
       loading: '读取中…',
       close: '关闭',
@@ -72,6 +84,18 @@ window.__ModuleLoader__.load({
       running: 'running',
       forked: 'forked',
       searchPlaceholder: 'Filter by title or workspace…',
+      contentSearchPlaceholder: 'Search titles, questions, answers: all keywords must match…',
+      searchContent: 'Search',
+      searching: 'Searching…',
+      searchResults: 'Keyword matches',
+      searchHits: 'hits',
+      searchEmpty: 'No conversations contain all of these keywords.',
+      searchFailed: ' failed to read',
+      searchFieldsLabel: 'Search in',
+      searchFieldTitle: 'Title',
+      searchFieldQuestion: 'Question',
+      searchFieldAnswer: 'Answer',
+      searchNote: 'Every keyword must appear in the selected fields of one conversation (not necessarily together, case-insensitive). Related conversations and keyword search are independent and can be used together.',
       refresh: 'Refresh',
       loading: 'Loading…',
       close: 'Close',
@@ -179,6 +203,24 @@ window.__ModuleLoader__.load({
 .st-sub{font-size:11px;color:var(--dsw-alias-label-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .st-toolbar{display:flex;gap:6px;align-items:center;padding:0 14px 10px;border-bottom:1px solid var(--dsw-alias-border-l1)}
 .st-toolbar .st-input{flex:1}
+.st-searchbar{display:flex;gap:6px;align-items:center;padding:0 14px 6px}
+.st-searchbar .st-input{flex:1}
+.st-search-scope{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;padding:0 14px 9px;border-bottom:1px solid var(--dsw-alias-border-l1);font-size:10.5px;color:var(--dsw-alias-label-secondary)}
+.st-search-scope-label{color:var(--dsw-alias-label-tertiary)}
+.st-scope-item{display:inline-flex;align-items:center;gap:3px;white-space:nowrap;cursor:pointer}
+.st-scope-item input{margin:0;accent-color:var(--dsw-alias-brand-primary)}
+.st-scope-item[data-locked="true"]{opacity:.55;cursor:default}
+.st-search-results{margin:2px 0 12px;padding:8px 9px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-2)}
+.st-search-head{display:flex;align-items:baseline;gap:6px;font-size:11.5px;color:var(--dsw-alias-label-primary);margin-bottom:2px}
+.st-search-head .st-grow{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.st-search-count{font-size:10.5px;color:var(--dsw-alias-label-tertiary);white-space:nowrap}
+.st-search-row{display:block;padding:5px 4px;border-radius:6px}
+.st-search-row + .st-search-row{border-top:1px solid var(--dsw-alias-border-l1)}
+.st-search-row .st-title{display:block;width:100%;font-size:12px;line-height:19px}
+.st-snippet{font-size:11px;line-height:1.55;color:var(--dsw-alias-label-secondary);word-break:break-word;margin-top:2px}
+.st-snippet-field{color:var(--dsw-alias-label-tertiary);margin-right:2px}
+.st-hit{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 22%,transparent);border-radius:3px;padding:0 1px;color:inherit}
+.st-search-note{font-size:10.5px;line-height:1.45;color:var(--dsw-alias-label-tertiary);margin-top:6px}
 .st-body{flex:1;overflow-y:auto;overflow-x:hidden;padding:10px 12px 16px}
 .st-group{margin-bottom:14px}
 .st-group-head{display:flex;align-items:center;gap:3px;margin:0 0 2px;padding:0 4px}
@@ -268,6 +310,24 @@ window.__ModuleLoader__.load({
     function matches(node, needle) {
       if (needle === '') return true
       return `${node.title || ''} ${node.cwdLabel || ''} ${node.cwd || ''}`.toLowerCase().includes(needle)
+    }
+
+    function escapeRegex(text) {
+      return String(text ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    }
+
+    function highlightSnippet(text, keywords) {
+      const value = String(text ?? '')
+      const terms = (keywords ?? [])
+        .filter((term) => typeof term === 'string' && term.length > 0)
+        .sort((left, right) => right.length - left.length)
+        .map(escapeRegex)
+      if (terms.length === 0 || value === '') return value
+      const pattern = new RegExp(`(${terms.join('|')})`, 'giu')
+      const parts = value.split(pattern)
+      return parts.map((part, index) => (index % 2 === 1
+        ? h('mark', { key: index, className: 'st-hit' }, part)
+        : part))
     }
 
     function filterNode(node, needle) {
@@ -360,6 +420,16 @@ window.__ModuleLoader__.load({
           node.children.map((child) => h(NodeView, { ...props, key: child.id, node: child, depth: depth + 1 }))) : null)
     }
 
+    const SEARCH_FIELD_OPTIONS = [
+      ['title', 'searchFieldTitle'],
+      ['question', 'searchFieldQuestion'],
+      ['answer', 'searchFieldAnswer'],
+    ]
+    function fieldLabel(t, field) {
+      const option = SEARCH_FIELD_OPTIONS.find(([value]) => value === field)
+      return option ? t(option[1]) : field
+    }
+
     function Panel({ t, openSession, sessionApi }) {
       const open = useOpen()
       const [data, setData] = React.useState(null)
@@ -367,6 +437,13 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = React.useState(false)
       const [error, setError] = React.useState('')
       const [query, setQuery] = React.useState('')
+      const [textQuery, setTextQuery] = React.useState('')
+      const [searching, setSearching] = React.useState(false)
+      const [searchData, setSearchData] = React.useState(null)
+      const [searchError, setSearchError] = React.useState('')
+      const [searchFor, setSearchFor] = React.useState('')
+      const [searchFields, setSearchFields] = React.useState(['title', 'question', 'answer'])
+      const searchRun = React.useRef(0)
       const [pending, setPending] = React.useState(null)
       const [noteFor, setNoteFor] = React.useState(null)
       const [renaming, setRenaming] = React.useState(null)
@@ -387,6 +464,53 @@ window.__ModuleLoader__.load({
           setLoading(false)
         }
       }, [])
+
+      const resetSearchResult = () => {
+        searchRun.current += 1
+        setSearching(false)
+        setSearchError('')
+        setSearchData(null)
+        setSearchFor('')
+      }
+
+      const updateTextQuery = (value) => {
+        setTextQuery(value)
+        resetSearchResult()
+      }
+
+      const toggleSearchField = (field) => {
+        if (searchFields.length === 1 && searchFields.includes(field)) return
+        setSearchFields((current) => (current.includes(field)
+          ? current.filter((item) => item !== field)
+          : SEARCH_FIELD_OPTIONS.map(([value]) => value).filter((value) => value === field || current.includes(value))))
+        resetSearchResult()
+      }
+
+      const runSearch = async () => {
+        const value = textQuery.trim()
+        if (value === '') {
+          setSearchData(null)
+          setSearchError('')
+          setSearchFor('')
+          return
+        }
+        const run = searchRun.current + 1
+        searchRun.current = run
+        setSearching(true)
+        setSearchError('')
+        try {
+          const next = await call(`search?q=${encodeURIComponent(value)}&fields=${encodeURIComponent(searchFields.join(','))}&limit=30`)
+          if (searchRun.current !== run) return
+          setSearchData(next)
+          setSearchFor(value)
+        } catch (failure) {
+          if (searchRun.current !== run) return
+          setSearchData(null)
+          setSearchError(String(failure?.message ?? failure))
+        } finally {
+          if (searchRun.current === run) setSearching(false)
+        }
+      }
 
       React.useEffect(() => {
         if (!open) {
@@ -628,10 +752,75 @@ window.__ModuleLoader__.load({
               disabled: loading || busy,
               onClick: () => load(true),
             }, loading ? t('loading') : t('refresh'))),
+          h('div', { className: 'st-searchbar' },
+            h('input', {
+              className: 'st-input',
+              value: textQuery,
+              placeholder: t('contentSearchPlaceholder'),
+              'aria-label': t('contentSearchPlaceholder'),
+              onChange: (event) => updateTextQuery(event.target.value),
+              onKeyDown: (event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault()
+                  runSearch()
+                }
+              },
+            }),
+            h('button', {
+              type: 'button',
+              className: 'st-btn',
+              disabled: searching || textQuery.trim() === '',
+              onClick: runSearch,
+            }, searching ? t('searching') : t('searchContent'))),
+          h('div', { className: 'st-search-scope', role: 'group', 'aria-label': t('searchFieldsLabel') },
+            h('span', { className: 'st-search-scope-label' }, `${t('searchFieldsLabel')}：`),
+            SEARCH_FIELD_OPTIONS.map(([field, key]) => h('label', {
+              key: field,
+              className: 'st-scope-item',
+              'data-locked': searchFields.length === 1 && searchFields.includes(field) ? 'true' : 'false',
+            },
+            h('input', {
+              type: 'checkbox',
+              checked: searchFields.includes(field),
+              disabled: searchFields.length === 1 && searchFields.includes(field),
+              onChange: () => toggleSearchField(field),
+            }),
+            t(key)))),
           pending !== null ? h('div', { className: 'st-banner' },
             h('span', { className: 'st-grow' }, `${t('pickBanner')}「${pending.title}」`),
             h('button', { type: 'button', className: 'st-btn', onClick: () => setPending(null) }, t('cancel'))) : null,
           h('div', { className: 'st-body' },
+            searching ? h('div', { className: 'st-search-results', role: 'status' },
+              h('div', { className: 'st-search-head' }, t('searching')),
+              h('div', { className: 'st-search-note' }, t('searchNote'))) : null,
+            searchError !== '' ? h('div', { className: 'st-error' }, searchError) : null,
+            !searching && searchData !== null && searchFor === textQuery.trim()
+              ? h('div', { className: 'st-search-results', role: 'region', 'aria-label': t('searchResults') },
+                h('div', { className: 'st-search-head' },
+                  h('span', { className: 'st-grow', title: `${t('searchResults')}：${searchData.keywords.join(' + ')}` },
+                    `${t('searchResults')}：${searchData.keywords.join(' + ')}`),
+                  h('span', { className: 'st-search-count' },
+                    `${searchData.results.length}/${searchData.total}${searchData.failed > 0 ? ` · ${searchData.failed}${t('searchFailed')}` : ''}`)),
+                searchData.results.length === 0
+                  ? h('div', { className: 'st-caption' }, t('searchEmpty'))
+                  : searchData.results.map((item) => h('div', { className: 'st-search-row', key: item.id },
+                    h('button', {
+                      type: 'button',
+                      className: 'st-title',
+                      title: item.title || t('untitled'),
+                      onClick: () => openSession(item.id),
+                    }, item.title || t('untitled')),
+                    h('div', { className: 'st-meta' }, [
+                      timestamp(item.updatedAt),
+                      item.cwdLabel,
+                      item.running ? t('running') : '',
+                      `${item.hits} ${t('searchHits')}（${(searchData.fields ?? []).map((field) => `${fieldLabel(t, field)}×${item.fieldHits?.[field] ?? 0}`).join(' · ')}）`,
+                    ].filter(Boolean).join(' · ')),
+                    h('div', { className: 'st-snippet' },
+                      item.snippetField ? h('span', { className: 'st-snippet-field' }, `${fieldLabel(t, item.snippetField)}：`) : null,
+                      highlightSnippet(item.snippet, searchData.keywords)))),
+                h('div', { className: 'st-search-note' }, t('searchNote')))
+              : null,
             error !== '' ? h('div', { className: 'st-error' }, error) : null,
             showFocus ? h('div', { className: 'st-focus' },
               h('button', {

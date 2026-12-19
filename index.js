@@ -37,6 +37,14 @@ const RELATED_DEFAULT_LIMIT = 15
 const RELATED_MAX_LIMIT = 40
 const RELATED_NEAR_MS = 3 * 24 * 60 * 60 * 1000
 const RELATED_MIN_SCORE = 3
+const SEARCH_DEFAULT_LIMIT = 15
+const SEARCH_MAX_LIMIT = 50
+const SEARCH_MAX_KEYWORDS = 8
+const SEARCH_MAX_TERM = 80
+const SEARCH_SNIPPET_CHARS = 180
+const SEARCH_LOAD_CONCURRENCY = 4
+const SEARCH_FIELDS = ['title', 'question', 'answer']
+const SEARCH_FIELD_LABELS = { title: '标题', question: '提问', answer: '回答' }
 
 // ---------------------------------------------------------------- helpers
 
@@ -225,7 +233,7 @@ async function saveTitles(deps) {
 }
 
 function readTitles(deps, ids) {
-  if (titleRefresh !== null) return titleRefresh
+  if (titleRefresh !== null) return titleRefresh.run
   const run = (async () => {
     const query = deps.ctx.get('sessionQuery')
     if (!query || typeof query.readTitleSnapshots !== 'function' || ids.length === 0) return
@@ -247,8 +255,10 @@ function readTitles(deps, ids) {
       slot.cancel()
     }
   })()
-  titleRefresh = run
-  run.then(() => { titleRefresh = null }, () => { titleRefresh = null })
+  const entry = { run, ids: new Set(ids) }
+  titleRefresh = entry
+  const clear = () => { if (titleRefresh === entry) titleRefresh = null }
+  run.then(clear, clear)
   return run
 }
 
@@ -266,6 +276,7 @@ async function collectSessions(deps, options = {}) {
 
   let mark = Date.now()
   const summaries = new Map()
+  let summariesLoaded = false
   const controller = deps.ctx.get('sessionController')
   if (controller && typeof controller.list === 'function') {
     const slot = deadline(20000)
@@ -275,6 +286,7 @@ async function collectSessions(deps, options = {}) {
         const id = String(item?.sessionId ?? '')
         if (id !== '') summaries.set(id, item)
       }
+      summariesLoaded = true
     } catch (error) {
       deps.log?.warn?.(`[session-tree] session list unavailable: ${String(error)}`)
     } finally {
@@ -301,7 +313,7 @@ async function collectSessions(deps, options = {}) {
   const ids = rows.map((row) => row.header.id)
   const stale = titleAt === 0 || Date.now() - titleAt > TITLE_TTL_MS
   const missing = ids.some((id) => !titleMap.has(id))
-  if (titleAt === 0 || fresh) {
+  if (titleAt === 0 || (fresh && options.refreshTitles !== false)) {
     // First run in this process with nothing on disk, or an explicit refresh:
     // wait for real titles once. Every other request reads the cache.
     await readTitles(deps, ids)
@@ -321,6 +333,7 @@ async function collectSessions(deps, options = {}) {
       createdAt: Number(header.createdAt ?? 0),
       updatedAt: Number(summary?.updatedAt ?? title?.updatedAt ?? header.createdAt ?? 0),
       running: summary?.running === true,
+      forceReload: !summariesLoaded || summary === undefined,
       isSeeded: header.isSeeded === true,
       forkParent: typeof header.parentSession === 'string' ? header.parentSession : '',
     }
@@ -351,6 +364,281 @@ async function attachPreviews(ctx, sessions, limit) {
     }
   }
   return sessions
+}
+
+// --------------------------------------------------------------- search
+
+// Extracted dialogue text stays in memory only. A session's updatedAt is the
+// cache key; changing sessions are re-read, removed sessions are dropped.
+const searchCache = new Map()
+const searchLoads = new Map()
+
+function normalizeSearchText(value) {
+  return String(value ?? '')
+    .replace(/\uFEFF/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function parseSearchTerms(input) {
+  if (!Array.isArray(input) && typeof input !== 'string') {
+    throw new Error('请输入字符串关键词；多个关键词用空格分隔。')
+  }
+  const fromArray = Array.isArray(input)
+  const rawItems = fromArray ? input : [input]
+  const terms = []
+  const seen = new Set()
+  for (const raw of rawItems) {
+    if (typeof raw !== 'string') {
+      if (raw === undefined || raw === null) continue
+      throw new Error('关键词必须是文本。')
+    }
+    const pieces = fromArray ? [raw] : raw.split(/\s+/u)
+    for (const piece of pieces) {
+      const term = normalizeSearchText(piece)
+      if (term === '') continue
+      if (Array.from(term).length > SEARCH_MAX_TERM) {
+        throw new Error(`单个关键词太长了（最多 ${SEARCH_MAX_TERM} 个字符）。`)
+      }
+      const key = term.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      terms.push(term)
+    }
+  }
+  if (terms.length === 0) {
+    throw new Error('请输入至少一个关键词；多个关键词用空格分隔，必须全部命中。')
+  }
+  if (terms.length > SEARCH_MAX_KEYWORDS) {
+    throw new Error(`关键词太多了：一次最多 ${SEARCH_MAX_KEYWORDS} 个。`)
+  }
+  return terms
+}
+
+function parseSearchFields(input) {
+  if (input === undefined || input === null) return [...SEARCH_FIELDS]
+  const rawItems = Array.isArray(input) ? input : String(input).split(/[,\s]+/u)
+  const fields = []
+  for (const raw of rawItems) {
+    if (typeof raw !== 'string') {
+      throw new Error('搜索范围必须是 title（标题）、question（提问）、answer（回答）之一。')
+    }
+    const key = raw.trim().toLowerCase()
+    if (key === '') continue
+    if (!SEARCH_FIELDS.includes(key)) {
+      throw new Error(`不认识的搜索范围「${raw}」：只能选 title（标题）、question（提问）、answer（回答）。`)
+    }
+    if (!fields.includes(key)) fields.push(key)
+  }
+  if (fields.length === 0) {
+    throw new Error('至少选择一个搜索范围：title（标题）、question（提问）、answer（回答）。')
+  }
+  return SEARCH_FIELDS.filter((field) => fields.includes(field))
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function countSearchMatches(text, pattern) {
+  pattern.lastIndex = 0
+  let count = 0
+  let match
+  while ((match = pattern.exec(text)) !== null) {
+    count++
+    if (match[0].length === 0) pattern.lastIndex++
+  }
+  return count
+}
+
+function firstSearchMatch(text, patterns) {
+  let first = -1
+  for (const pattern of patterns) {
+    pattern.lastIndex = 0
+    const match = pattern.exec(text)
+    if (match && (first < 0 || match.index < first)) first = match.index
+  }
+  return first
+}
+
+function searchSnippet(text, patterns) {
+  const matchAt = firstSearchMatch(text, patterns)
+  if (matchAt < 0) return text.slice(0, SEARCH_SNIPPET_CHARS)
+  let start = Math.max(0, matchAt - 60)
+  let end = Math.min(text.length, start + SEARCH_SNIPPET_CHARS)
+  if (end - start < SEARCH_SNIPPET_CHARS) start = Math.max(0, end - SEARCH_SNIPPET_CHARS)
+  if (start > 0 && text.charCodeAt(start) >= 0xDC00 && text.charCodeAt(start) <= 0xDFFF) start--
+  if (end < text.length && text.charCodeAt(end - 1) >= 0xD800 && text.charCodeAt(end - 1) <= 0xDBFF) end++
+  return `${start > 0 ? '…' : ''}${text.slice(start, end).trim()}${end < text.length ? '…' : ''}`
+}
+
+async function refreshSearchSessions(deps, includeTitle = false) {
+  const collected = await collectSessions(deps, { fresh: true, refreshTitles: false })
+  if (!collected.available || !includeTitle) return collected
+  let sessions = collected.sessions
+  const stale = titleAt === 0 || Date.now() - titleAt > TITLE_TTL_MS
+  const missing = sessions.some((session) => !titleMap?.has(session.id))
+  const ids = sessions.map((session) => session.id)
+  const activeRefresh = titleRefresh
+  if (stale || missing) {
+    try {
+      if (activeRefresh !== null) {
+        await activeRefresh.run
+        const uncovered = ids.filter((id) => !activeRefresh.ids.has(id) && !titleMap?.has(id))
+        if (uncovered.length > 0) await readTitles(deps, uncovered)
+      } else {
+        await readTitles(deps, ids)
+      }
+    } catch (error) {
+      deps.log?.warn?.(`[session-tree] search title refresh failed: ${String(error)}`)
+    }
+  }
+  if (titleMap) {
+    sessions = sessions.map((session) => ({
+      ...session,
+      title: titleMap.get(session.id)?.text ?? session.title,
+    }))
+  }
+  return { ...collected, sessions }
+}
+
+async function readSearchEntry(deps, session) {
+  const query = deps.ctx.get('sessionQuery')
+  if (!query || typeof query.readSession !== 'function') throw new Error('readSession 不可用')
+  const forceReload = session.forceReload === true
+  const cached = forceReload ? undefined : searchCache.get(session.id)
+  if (cached && cached.updatedAt === session.updatedAt) return cached
+  const pending = searchLoads.get(session.id)
+  if (pending && pending.updatedAt === session.updatedAt) return pending.promise
+  const load = (async () => {
+    const snapshot = await query.readSession(session.id)
+    const messages = []
+    for (const event of snapshot?.events ?? []) {
+      const view = referenceView(event)
+      if (view?.kind === 'user') {
+        const text = cleanPreview(view.text)
+        if (text === '' || isSyntheticUserText(text)) continue
+        messages.push({ role: 'user', text })
+      } else if (view?.kind === 'assistant') {
+        const text = normalizeSearchText(view.text)
+        if (text !== '') messages.push({ role: 'assistant', text })
+      }
+    }
+    const entry = { updatedAt: session.updatedAt, messages }
+    const current = searchCache.get(session.id)
+    if (!current || current.updatedAt <= session.updatedAt) searchCache.set(session.id, entry)
+    return entry
+  })()
+  searchLoads.set(session.id, { updatedAt: session.updatedAt, promise: load })
+  try {
+    return await load
+  } finally {
+    if (searchLoads.get(session.id)?.promise === load) searchLoads.delete(session.id)
+  }
+}
+
+async function loadSearchEntries(deps, sessions) {
+  const queue = [...sessions]
+  const loaded = []
+  let failed = 0
+  const worker = async () => {
+    while (queue.length > 0) {
+      const session = queue.shift()
+      try {
+        loaded.push({ session, entry: await readSearchEntry(deps, session) })
+      } catch (error) {
+        failed++
+        deps.log?.warn?.(`[session-tree] search read failed for ${shortId(session.id)}: ${String(error)}`)
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(SEARCH_LOAD_CONCURRENCY, queue.length) }, () => worker()))
+  return { loaded, failed }
+}
+
+function scoreSearchSession(session, entry, terms, patterns, fields) {
+  const termHits = terms.map(() => 0)
+  const fieldHits = { title: 0, question: 0, answer: 0 }
+  let best = null
+  let total = 0
+  const consider = (text, field, priority) => {
+    const counts = patterns.map((pattern) => countSearchMatches(text, pattern))
+    const sum = counts.reduce((left, right) => left + right, 0)
+    if (sum === 0) return
+    for (let index = 0; index < counts.length; index++) termHits[index] += counts[index]
+    fieldHits[field] += sum
+    total += sum
+    const distinct = counts.filter((count) => count > 0).length
+    if (best === null || distinct > best.distinct ||
+      (distinct === best.distinct && sum > best.sum) ||
+      (distinct === best.distinct && sum === best.sum && priority > best.priority)) {
+      best = { text, field, distinct, sum, priority }
+    }
+  }
+  if (fields.includes('title')) {
+    const titleText = normalizeSearchText(session.title)
+    if (titleText !== '') consider(titleText, 'title', 0)
+  }
+  for (const message of entry.messages) {
+    if (message.role === 'user' && fields.includes('question')) consider(message.text, 'question', 2)
+    else if (message.role === 'assistant' && fields.includes('answer')) consider(message.text, 'answer', 1)
+  }
+  if (termHits.some((count) => count === 0) || best === null) return null
+  return {
+    id: session.id,
+    title: session.title || '',
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+    cwd: session.cwd,
+    cwdLabel: session.cwdLabel || '',
+    running: session.running === true,
+    hits: total,
+    fieldHits,
+    termHits,
+    snippet: searchSnippet(best.text, patterns),
+    snippetField: best.field,
+  }
+}
+
+async function searchConversations(deps, options = {}) {
+  const terms = parseSearchTerms(options.input)
+  const fields = parseSearchFields(options.fields)
+  const query = deps.ctx.get('sessionQuery')
+  if (!query || typeof query.readSession !== 'function') {
+    throw new Error('读不到会话内容（sessionQuery 不可用）。')
+  }
+  const collected = await refreshSearchSessions(deps, fields.includes('title'))
+  if (!collected.available) throw new Error('读不到会话列表（sessionQuery 不可用）。')
+  const sessions = collected.sessions
+  const wanted = new Set(sessions.map((session) => session.id))
+  for (const id of searchCache.keys()) if (!wanted.has(id)) searchCache.delete(id)
+  const patterns = terms.map((term) => new RegExp(escapeRegExp(term), 'giu'))
+  const titleOnly = fields.length === 1 && fields[0] === 'title'
+  let loaded
+  let failed = 0
+  if (titleOnly) {
+    loaded = sessions.map((session) => ({ session, entry: { updatedAt: session.updatedAt, messages: [] } }))
+  } else {
+    ({ loaded, failed } = await loadSearchEntries(deps, sessions))
+  }
+  const results = []
+  for (const { session, entry } of loaded) {
+    const hit = scoreSearchSession(session, entry, terms, patterns, fields)
+    if (hit !== null) results.push(hit)
+  }
+  results.sort((left, right) => right.hits - left.hits || right.updatedAt - left.updatedAt)
+  const rawLimit = Number(options.limit)
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0
+    ? Math.min(Math.max(Math.floor(rawLimit), 1), SEARCH_MAX_LIMIT)
+    : SEARCH_DEFAULT_LIMIT
+  return {
+    keywords: terms,
+    fields,
+    total: results.length,
+    results: results.slice(0, limit),
+    scanned: sessions.length,
+    failed,
+  }
 }
 
 function resolveSessionId(input, sessions) {
@@ -1055,8 +1343,8 @@ function makeTreeTool(deps) {
     name: 'conversation_tree',
     description:
       '会话树：把流程上相关的对话串成一棵树（标注前后关系与说明），侧栏「对话树」面板按这棵树展示。' +
-      '查历史时先用它定位同一条线上的其他会话：find 按组名/标题/说明秒查，' +
-      'chain 看某个会话属于哪一组、上面几个、下面几个、每条关系写了什么。' +
+      '按关键词找对话用 search：默认同时搜会话标题、用户提问和助手回答的文字消息，可用 fields 选 title/question/answer；多个关键词用空格分隔（或传 keywords 数组），每个都必须出现才算命中，不区分大小写；返回命中的会话、标题/提问/回答各自命中数、各关键词命中数、摘录及所在字段，按命中处数、最近活跃排序。' +
+      'find 只按组名/标题/说明找（不读正文）；chain 看某个会话属于哪一组、上面几个、下面几个、每条关系写了什么。' +
       'related 找某个会话的相关对话，标准比面板宽松：正文引用（提到/查过）、同组/派生、标题用词相近、同工作区时间接近、共同引用同一会话都算候选；' +
       '缺省 session 时按最近活跃会话推断，limit 默认 15（最多 40），候选多但每条带理由，自己判断哪几条真是同一条线。' +
       'action=list 列出全部会话与当前树；read 读一个会话开头的用户消息（判断话题够不够）；' +
@@ -1067,18 +1355,20 @@ function makeTreeTool(deps) {
       properties: {
         action: {
           type: 'string',
-          enum: ['list', 'read', 'chain', 'find', 'related', 'link', 'unlink', 'note', 'group'],
+          enum: ['list', 'read', 'search', 'chain', 'find', 'related', 'link', 'unlink', 'note', 'group'],
           description: '要执行的动作',
         },
         child: { type: 'string', description: 'link/unlink/note：后发生的那个会话（id 或前缀）' },
         parent: { type: 'string', description: 'link：作为前因的会话（id 或前缀）' },
         session: { type: 'string', description: 'read/chain/related：要看的会话（id 或前缀）；related 省略时取最近活跃会话' },
         id: { type: 'string', description: 'group：组内任意一个会话（id 或前缀）' },
-        query: { type: 'string', description: 'find：关键词，匹配组名/会话标题/连线说明（不读正文）' },
+        query: { type: 'string', description: 'find：关键词，匹配组名/会话标题/连线说明（不读正文）；search：要搜的关键词，多个用空格分隔，全部命中；也可改用 keywords 数组（每个元素是一个必须命中的词组）' },
+        keywords: { type: 'array', items: { type: 'string' }, description: 'search：关键词数组，每个元素都必须命中；与 query 二选一' },
+        fields: { type: 'array', items: { type: 'string', enum: ['title', 'question', 'answer'] }, description: 'search：搜索范围，title=会话标题，question=用户提问，answer=助手回答；默认三个全选' },
         note: { type: 'string', description: '前后关系说明，一句话' },
         title: { type: 'string', description: 'group 的组名；link 时也可顺带给新组命名' },
         preview: { type: 'boolean', description: 'list 时附带每个会话的第一条用户消息（更慢但更准）' },
-        limit: { type: 'number', description: 'list 最多列出多少个会话（默认 30）；related 最多返回多少个候选（默认 15，最多 40）' },
+        limit: { type: 'number', description: 'list 最多列出多少个会话（默认 30）；related 最多返回多少个候选（默认 15，最多 40）；search 最多返回多少个会话（默认 15，最多 50）' },
       },
       required: ['action'],
     },
@@ -1142,6 +1432,58 @@ function makeTreeTool(deps) {
         return { text: parts.join('\n') }
       }
 
+      if (action === 'search') {
+        const queryText = typeof args?.query === 'string'
+          ? args.query
+          : (typeof args?.q === 'string' ? args.q : '')
+        const keywordInput = args?.keywords
+        const hasKeywords = Array.isArray(keywordInput) && keywordInput.length > 0
+        if (hasKeywords && queryText.trim() !== '') {
+          return { text: 'search 的 query 和 keywords 只能传一个：多个关键词用空格分隔的 query，或用 keywords 数组表示多个词组。' }
+        }
+        const raw = hasKeywords ? keywordInput : queryText
+        let terms
+        try {
+          terms = parseSearchTerms(raw)
+        } catch (error) {
+          return { text: `${String(error?.message ?? error)} 例：action=search query="FlClash 安全"（两个词都要出现）。` }
+        }
+        let payload
+        try {
+          payload = await searchConversations(deps, { input: raw, fields: args?.fields, limit: args?.limit })
+        } catch (error) {
+          return { text: `关键词搜索失败：${String(error?.message ?? error)}` }
+        }
+        const fieldSelection = payload.fields.map((field) => SEARCH_FIELD_LABELS[field]).join(' + ')
+        const lines = [
+          `关键词搜索 ${terms.map((term) => `「${term}」`).join(' + ')}：同时命中 ${payload.total} 个会话` +
+          `${payload.failed > 0 ? `（${payload.failed} 个会话读取失败）` : ''}；搜索范围：${fieldSelection}；扫描 ${payload.scanned} 个会话。`,
+          '标题来自会话标题；提问只算用户的文字消息（系统提示不算），回答只算助手的文字消息；每个关键词都必须在同一个会话的所选范围里出现，不要求相邻。',
+        ]
+        if (payload.total === 0) {
+          lines.push('', '没有找到同时包含这些关键词的会话。可以换更短的关键词，或放宽 fields（title=标题、question=提问、answer=回答）。')
+          return { text: lines.join('\n') }
+        }
+        for (const [index, item] of payload.results.entries()) {
+          const meta = [
+            stamp(item.updatedAt),
+            item.cwdLabel ? `[${item.cwdLabel}]` : '',
+            item.running ? '[运行中]' : '',
+          ].filter(Boolean).join('  ')
+          lines.push(
+            '',
+            `${index + 1}. ${shortId(item.id)}  ${meta}  「${item.title || '(未命名)'}」`,
+            `   命中 ${item.hits} 处（${payload.fields.map((field) => `${SEARCH_FIELD_LABELS[field]}×${item.fieldHits[field]}`).join('，')}；${item.termHits.map((count, termIndex) => `${terms[termIndex]}×${count}`).join('，')}）`,
+            `   〔${SEARCH_FIELD_LABELS[item.snippetField]}〕${item.snippet}`,
+          )
+        }
+        if (payload.total > payload.results.length) {
+          lines.push('', `…还有 ${payload.total - payload.results.length} 个会话未列出（增加 limit 可多看，最多 ${SEARCH_MAX_LIMIT}）。`)
+        }
+        lines.push('', '要看某个会话在树里的位置用 chain；要读正文用会话查询工具或打开会话。')
+        return { text: lines.join('\n') }
+      }
+
       if (action === 'chain' || action === 'find') {
         const { available, sessions } = await collectSessions(deps)
         if (!available) return { text: '读不到会话列表（sessionQuery 不可用）。' }
@@ -1154,7 +1496,7 @@ function makeTreeTool(deps) {
           const matchedGroups = tree.groups.filter((group) => groupMatches(group, needle))
           const matchedSingles = tree.singles.filter((node) => nodeMatches(node, needle))
           if (matchedGroups.length === 0 && matchedSingles.length === 0) {
-            return { text: `组名、标题和说明里都没有「${needle}」。find 不读正文；要看正文请用会话检索工具。` }
+            return { text: `组名、标题和说明里都没有「${needle}」。find 不读正文；关键词搜标题/正文用 action=search query="关键词1 关键词2"（可用 fields 只搜 title、question 或 answer）。` }
           }
           const lines = [
             `匹配「${needle}」：${matchedGroups.length} 组、${matchedSingles.length} 个未归类会话（只查标题/组名/说明，不读正文）`,
@@ -1169,7 +1511,7 @@ function makeTreeTool(deps) {
               lines.push(`  · ${shortId(node.id)}  ${stamp(node.updatedAt)}  ${node.title || '(未命名)'}${node.cwdLabel ? `  [${node.cwdLabel}]` : ''}`)
             }
           }
-          lines.push('', '要看正文：先 chain 确认这条线，再用会话检索工具只取需要的那个。')
+          lines.push('', '要看正文：用 action=search 按关键词搜，或先 chain 确认这条线再用会话查询工具读。')
           return { text: lines.join('\n') }
         }
 
@@ -1326,6 +1668,16 @@ function makeHandler(deps, action) {
         const url = new URL(req.url ?? '/', 'http://127.0.0.1')
         return send(200, await relatedPayload(deps, url.searchParams.get('session'), url.searchParams.get('limit')))
       }
+      if (action === 'search') {
+        if (req.method !== 'GET') return send(405, { ok: false, error: 'method not allowed' })
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+        const limitRaw = Number(url.searchParams.get('limit'))
+        return send(200, { ok: true, ...(await searchConversations(deps, {
+          input: url.searchParams.get('q') ?? url.searchParams.get('query') ?? '',
+          fields: url.searchParams.get('fields') ?? undefined,
+          limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 30,
+        })) })
+      }
       if (req.method !== 'POST') return send(405, { ok: false, error: 'method not allowed' })
       return send(200, await applyOp(deps, await readBody(req)))
     } catch (error) {
@@ -1341,7 +1693,7 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => {
     const disposers = []
-    for (const action of ['data', 'apply', 'related']) {
+    for (const action of ['data', 'apply', 'related', 'search']) {
       const result = ctx.webServer.register({
         kind: 'exact',
         path: `${ROUTE}/${action}`,
