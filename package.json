@@ -19,6 +19,9 @@
   "bugs": {
     "url": "https://github.com/rongzichen1/dsh-session-tree/issues"
   },
+  "engines": {
+    "dsh": ">=0.2.3-alpha.2"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
